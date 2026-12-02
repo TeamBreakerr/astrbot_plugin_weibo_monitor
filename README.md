@@ -1,5 +1,9 @@
 # AstrBot 微博监控插件 (Weibo Monitor)
 
+> **TeamBreakerr fork**：基于上游 [jiantoucn/astrbot_plugin_weibo_monitor](https://github.com/jiantoucn/astrbot_plugin_weibo_monitor) v1.22.2，自行维护。
+> 改动见 [CHANGELOG](CHANGELOG.md) 中 `-tb` 版本：转发微博附带原文和原图、图片下载 Referer 修复。
+> 同步上游：`git fetch upstream && git merge upstream/main`。改完在容器里跑一遍 `tests/check_retweet.py`（用法见文件头）。
+
 定时监控微博用户动态并推送到指定会话。  
 由 Trae 配合 Gemini-3-Flash-Preview 和 MiniMax-M2.5 模型开发，DeepSeek-V4-Pro、MiniMax-M2.7、MiMo-V2.5-Pro 和 GPT 5.6 Sol 模型进行后续维护和更新。  
 感谢雷总免费提供的 Tokens！  

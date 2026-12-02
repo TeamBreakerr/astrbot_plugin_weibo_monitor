@@ -57,6 +57,7 @@ CONFIG_GROUPS = {
         "show_full_weibo_text",
         "send_original",
         "send_forward",
+        "show_retweet_content",
     ),
     "media_settings": (
         "enable_image_download",
@@ -2142,12 +2143,43 @@ class WeiboMonitor(Star):
             return None
 
     def _format_post_text(self, post: dict, msg_format: str) -> str:
-        """格式化微博文本内容"""
+        """格式化微博文本内容；转发微博会在正文后附上被转发的原文。"""
         return msg_format.format(
             name=post.get("username", "未知用户"),
-            weibo=post["text"],
+            weibo=self._compose_weibo_text(post),
             link=post["link"],
         )
+
+    @staticmethod
+    def _compose_weibo_text(post: dict) -> str:
+        """拼接正文与被转发原文（若有）。"""
+        text = post.get("text", "")
+        retweet = post.get("retweet")
+        if not isinstance(retweet, dict):
+            return text
+        rt_text = (retweet.get("text") or "").strip() or "（原微博无文字）"
+        rt_name = (retweet.get("username") or "").strip()
+        header = f"↪ 转发 @{rt_name}：" if rt_name else "↪ 转发："
+        block = f"{header}{rt_text}"
+        return f"{text}\n\n{block}" if text else block
+
+    async def _build_retweet_info(
+        self, mblog: dict, uid: str = ""
+    ) -> dict[str, Any] | None:
+        """提取被转发微博的作者、正文、链接和图片；原微博被删除时仍返回提示文字。"""
+        retweet = mblog.get("retweeted_status")
+        if not isinstance(retweet, dict):
+            return None
+        user = retweet.get("user") if isinstance(retweet.get("user"), dict) else {}
+        text_html = await self._resolve_mblog_text_html(retweet, uid)
+        rt_uid = str(user.get("id") or "").strip()
+        rt_bid = str(retweet.get("bid") or "").strip()
+        return {
+            "username": str(user.get("screen_name") or "").strip(),
+            "text": self.clean_text(text_html),
+            "link": f"{WEIBO_WEB_BASE}/{rt_uid}/{rt_bid}" if rt_uid and rt_bid else "",
+            "image_urls": self._extract_image_urls(retweet, text_html),
+        }
 
     async def _download_post_images(self, post: dict) -> list[str]:
         """下载微博图片并返回本地路径列表"""
@@ -2427,7 +2459,7 @@ class WeiboMonitor(Star):
                 image_urls = self._extract_image_urls(mblog)
                 video_info = self._extract_video_info(mblog)
 
-                return {
+                post = {
                     "text": text,
                     "link": link,
                     "username": username,
@@ -2438,6 +2470,22 @@ class WeiboMonitor(Star):
         except Exception as e:
             logger.error(f"抓取单条微博出错: {e}，bid: {bid}")
             return None
+
+        # 在释放请求信号量之后再解析转发原文：长原文可能需要再次请求，信号量不可重入。
+        if "retweeted_status" in mblog and self._get_config(
+            "show_retweet_content", True
+        ):
+            try:
+                retweet_info = await self._build_retweet_info(mblog, uid)
+            except Exception as e:
+                logger.warning(f"WeiboMonitor: 解析微博 {bid} 的转发原文失败: {e}")
+                retweet_info = None
+            if retweet_info:
+                for url in retweet_info.pop("image_urls", []):
+                    if url not in post["image_urls"]:
+                        post["image_urls"].append(url)
+                post["retweet"] = retweet_info
+        return post
 
     async def _resolve_mblog_text_html(self, mblog: dict, uid: str = "") -> str:
         """按配置获取微博正文；全文失败时安全回退列表摘要。"""
@@ -4348,18 +4396,32 @@ class WeiboMonitor(Star):
             image_urls = self._extract_image_urls(mblog, text_html)
             video_info = self._extract_video_info(mblog)
 
-            new_posts.append(
-                {
-                    "_post_id": str(current_id),
-                    "_uid": uid,
-                    "text": text,
-                    "link": link,
-                    "username": username,
-                    "created_at": created_at,
-                    "image_urls": image_urls,
-                    "video_info": video_info,
-                }
-            )
+            retweet_info = None
+            if is_forward and self._get_config("show_retweet_content", True):
+                try:
+                    retweet_info = await self._build_retweet_info(mblog, uid)
+                except Exception as e:
+                    logger.warning(
+                        f"WeiboMonitor: 解析微博 {current_id} 的转发原文失败: {e}"
+                    )
+                if retweet_info:
+                    for url in retweet_info.pop("image_urls", []):
+                        if url not in image_urls:
+                            image_urls.append(url)
+
+            new_post = {
+                "_post_id": str(current_id),
+                "_uid": uid,
+                "text": text,
+                "link": link,
+                "username": username,
+                "created_at": created_at,
+                "image_urls": image_urls,
+                "video_info": video_info,
+            }
+            if retweet_info:
+                new_post["retweet"] = retweet_info
+            new_posts.append(new_post)
 
             if force_fetch:
                 break

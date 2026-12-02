@@ -36,7 +36,8 @@
       "message_format": {"type": "string", "default": "🔔 {name} 发微博啦！\n\n{weibo}\n\n链接: {link}", "description": "推送消息格式", "hint": "支持 {name}、{weibo}、{link}。"},
       "show_full_weibo_text": {"type": "bool", "default": false, "description": "完整展示超长微博正文", "hint": "默认关闭并使用列表摘要。开启后会为超长微博额外请求全文；获取失败时自动回退摘要。"},
       "send_original": {"type": "bool", "default": true, "description": "推送原创微博"},
-      "send_forward": {"type": "bool", "default": true, "description": "推送转发微博"}
+      "send_forward": {"type": "bool", "default": true, "description": "推送转发微博"},
+      "show_retweet_content": {"type": "bool", "default": true, "description": "转发微博附带原文", "hint": "开启后，转发微博的推送会在正文后附上「↪ 转发 @原作者：原文」，并一起推送原微博的图片。"}
     }
   },
   "media_settings": {
@@ -119,6 +120,7 @@
   "whitelist_keywords": {"type": "list", "item_type": "string", "default": [], "invisible": true},
   "send_original": {"type": "bool", "default": true, "invisible": true},
   "send_forward": {"type": "bool", "default": true, "invisible": true},
+  "show_retweet_content": {"type": "bool", "default": true, "invisible": true},
   "enable_plugin_log": {"type": "bool", "default": true, "invisible": true},
   "plugin_log_max_size": {"type": "int", "default": 1, "invisible": true},
   "enable_daily_log": {"type": "bool", "default": true, "invisible": true},
