@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
@@ -18,6 +19,8 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api.web import error_response, json_response, request
 from bs4 import BeautifulSoup
+
+from .weibo_sso import WeiboSSO, WeiboSSOError
 
 # 常量定义
 DEFAULT_CHECK_INTERVAL = 10  # 默认检查间隔（分钟）
@@ -35,6 +38,9 @@ DEFAULT_HOTSEARCH_INTERVAL = 60
 DEFAULT_HOTSEARCH_TOP_N = 10
 DEFAULT_HOTSEARCH_TEMPLATE = "🔥 微博热搜榜 Top {top_n}\n⏰ 更新时间: {time}\n\n{items}"
 PLUGIN_NAME = "astrbot_plugin_weibo_monitor"
+SSO_RENEW_INTERVAL = 6 * 3600  # 扫码登录后每 6 小时主动续期一次（SUB 有效期 7 天）
+SSO_RETRY_INTERVAL = 30 * 60  # 续期失败后至少间隔 30 分钟再试
+QR_LOGIN_TIMEOUT = 180  # 扫码登录二维码等待时间（秒）
 TARGET_ID_FAILURE_GUIDANCE = (
     "💡 请到未收到消息的目标群聊或私聊中执行 /weibo_umo，核对命令返回的完整会话 ID；"
     "不要填写平台原始群号或用户号。若 ID 一致，请检查机器人主动发消息权限和适配器日志。"
@@ -126,6 +132,12 @@ class WeiboMonitor(Star):
         self.temp_images_dir = self.data_dir / "temp_images"
         if not self.temp_images_dir.exists():
             self.temp_images_dir.mkdir(parents=True, exist_ok=True)
+
+        # 扫码登录凭据与自动续期（fork 新增）
+        self.sso = WeiboSSO(self.data_dir / "sso_jar.json")
+        self._sso_lock = asyncio.Lock()
+        self._sso_last_attempt = float("-inf")
+        self._qr_login_task: asyncio.Task | None = None
 
         self._migrate_grouped_config()
         self._register_web_apis()
@@ -1899,6 +1911,12 @@ class WeiboMonitor(Star):
 
     async def terminate(self):
         self.running = False
+        if self._qr_login_task and not self._qr_login_task.done():
+            self._qr_login_task.cancel()
+            try:
+                await self._qr_login_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if self.monitor_task:
             self.monitor_task.cancel()
             try:
@@ -2828,6 +2846,47 @@ class WeiboMonitor(Star):
             yield event.plain_result(f"⚠️ 暂时无法验证 Cookie: {e}")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("weibo_login")
+    async def weibo_login(self, event: AstrMessageEvent):
+        """扫码登录微博，之后自动续期 Cookie"""
+        if self._qr_login_task and not self._qr_login_task.done():
+            yield event.plain_result(
+                "⏳ 已有一个扫码登录在进行中，请扫描之前的二维码，或等它过期后再试。"
+            )
+            return
+        try:
+            qr = await self.sso.start_qr()
+        except Exception as e:
+            logger.warning(f"WeiboMonitor: 生成登录二维码失败: {type(e).__name__}: {e}")
+            yield event.plain_result(
+                f"❌ 生成登录二维码失败（{type(e).__name__}），请稍后重试。"
+            )
+            return
+        img_path = self.temp_images_dir / f"weibo_login_qr_{int(time.time())}.png"
+        try:
+            import qrcode
+
+            qrcode.make(qr.qr_content, box_size=8, border=3).save(str(img_path))
+            image = Comp.Image.fromFileSystem(str(img_path))
+        except Exception as e:
+            logger.warning(f"WeiboMonitor: 本地生成二维码失败，改用微博图片: {e}")
+            image = Comp.Image.fromURL(qr.image_url)
+        self._qr_login_task = asyncio.create_task(
+            self._finish_qr_login(qr, event.unified_msg_origin, img_path)
+        )
+        yield event.chain_result(
+            [
+                Comp.Plain(
+                    "📱 请在 3 分钟内用微博 App「扫一扫」扫描下面的二维码，"
+                    "并在手机上点「确认登录」。\n"
+                    "登录成功后插件会每 6 小时自动续期 Cookie。请勿在群聊里使用，"
+                    "任何人扫码都会把机器人登录到他的账号。\n"
+                ),
+                image,
+            ]
+        )
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("weibo_cookie")
     async def weibo_cookie(self, event: AstrMessageEvent, cookie: str = ""):
         """更换微博 Cookie 并自动重载插件"""
@@ -3250,8 +3309,21 @@ class WeiboMonitor(Star):
         status_lines.append(
             f"- Cookie：{cookie_labels.get(readiness['cookie_status'], '⏳ 待验证')}"
         )
+        if self.sso.has_session():
+            last_renew = self._data.get("_sso_last_renew", 0)
+            try:
+                last_renew_text = datetime.fromtimestamp(
+                    float(last_renew), timezone(timedelta(hours=8))
+                ).strftime("%Y-%m-%d %H:%M")
+            except (TypeError, ValueError, OSError):
+                last_renew_text = "未知"
+            status_lines.append(
+                f"- 自动续期：✅ 已扫码登录，上次续期 {last_renew_text}（每 6 小时）"
+            )
+        else:
+            status_lines.append("- 自动续期：❌ 未扫码登录（私聊发送 /weibo_login 开启）")
         status_lines.append(
-            "- 敏感命令：/weibo_export、/weibo_import、/weibo_cookie 仅 AstrBot "
+            "- 敏感命令：/weibo_export、/weibo_import、/weibo_cookie、/weibo_login 仅 AstrBot "
             "全局管理员可用（请在 AstrBot 的 admins_id/“管理员 ID”中配置，"
             "不在本插件中配置）"
         )
@@ -3528,6 +3600,118 @@ class WeiboMonitor(Star):
             logger.debug(f"WeiboMonitor: 检查 Cookie 健康状态失败: {e}")
             return "error"
 
+    # ---------- 扫码登录与自动续期（fork 新增） ----------
+    def _sso_retry_allowed(self) -> bool:
+        return (
+            self.sso.has_session()
+            and time.monotonic() - self._sso_last_attempt >= SSO_RETRY_INTERVAL
+        )
+
+    def _sso_renew_due(self) -> bool:
+        last = self._data.get("_sso_last_renew", 0)
+        try:
+            last = float(last)
+        except (TypeError, ValueError):
+            last = 0
+        return self._sso_retry_allowed() and time.time() - last >= SSO_RENEW_INTERVAL
+
+    def _cookie_invalid_message(self) -> str:
+        if self.sso.has_session():
+            cause = (
+                "插件已尝试用扫码登录凭据自动续期，但没有成功"
+                "（凭据可能已过期，或微博要求账号验证）。"
+            )
+        else:
+            cause = (
+                "m.weibo.cn 的登录 Cookie 只有 7 天有效期，手动复制的 Cookie 无法自动续期。"
+            )
+        return (
+            "⚠️ 微博监控 Cookie 失效提醒：微博登录已失效，微博动态自动监控已暂停。\n"
+            f"{cause}\n"
+            "请私聊机器人发送 /weibo_login，用微博 App 扫码登录（二维码约 3 分钟有效）。"
+            "登录后插件每 6 小时自动续期，恢复后会补推期间的微博。"
+        )
+
+    async def _apply_login_cookie(self, cookie: str, reason: str) -> bool:
+        """保存扫码登录/续期得到的 Cookie，失败时回滚。"""
+        snapshot = self._take_persistence_snapshot()
+        self._set_config("weibo_cookie", cookie)
+        self.cookie_invalid_notified = False
+        self._data["_backup_weibo_cookie"] = cookie
+        self._data["_cookie_fingerprint"] = self._cookie_fingerprint(cookie)
+        self._data["_sso_last_renew"] = int(time.time())
+        if not await self._save_plugin_config_async(reason):
+            await self._rollback_persistence_snapshot(snapshot, f"{reason}失败回滚")
+            return False
+        self._save_data()
+        self._set_cookie_health_status("valid")
+        return True
+
+    async def _sso_renew(self, reason: str) -> str:
+        """用扫码登录凭据续期 Cookie。返回 ok / no_session / expired / error。"""
+        if not self.sso.has_session():
+            return "no_session"
+        async with self._sso_lock:
+            self._sso_last_attempt = time.monotonic()
+            try:
+                result = await self.sso.renew()
+            except WeiboSSOError as e:
+                logger.warning(f"WeiboMonitor: {reason}续期失败: {e}")
+                return "expired"
+            except Exception as e:
+                logger.warning(
+                    f"WeiboMonitor: {reason}续期网络错误: {type(e).__name__}: {e}"
+                )
+                return "error"
+            if not await self._apply_login_cookie(result["cookie"], f"{reason}续期"):
+                logger.warning(f"WeiboMonitor: {reason}续期成功，但 Cookie 保存失败")
+                return "error"
+        login_at = ""
+        try:
+            login_at = datetime.fromtimestamp(
+                int(result["login_state"]), timezone(timedelta(hours=8))
+            ).strftime("%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError, KeyError):
+            pass
+        logger.info(
+            f"WeiboMonitor: {reason}续期成功 (UID {result.get('uid')}, 登录时间 {login_at or '未知'})"
+        )
+        return "ok"
+
+    async def _finish_qr_login(self, qr, target: str, img_path):
+        async def on_scanned():
+            await self._send_text_to_targets(
+                [target], "👀 已扫码，请在手机上点「确认登录」。", reason="扫码登录进度"
+            )
+
+        try:
+            result = await self.sso.wait_qr(
+                qr, timeout=QR_LOGIN_TIMEOUT, on_scanned=on_scanned
+            )
+            async with self._sso_lock:
+                saved = await self._apply_login_cookie(result["cookie"], "扫码登录")
+            if saved:
+                logger.info(f"WeiboMonitor: 扫码登录成功 (UID {result.get('uid')})")
+                msg = (
+                    f"✅ 微博扫码登录成功（UID {result.get('uid')}），Cookie 已更新，"
+                    "微博监控已恢复；之后每 6 小时自动续期。"
+                )
+            else:
+                msg = "⚠️ 扫码登录成功，但 Cookie 保存失败，请查看插件日志。"
+        except WeiboSSOError as e:
+            msg = f"❌ 扫码登录未完成：{e}。需要的话重新发送 /weibo_login。"
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"WeiboMonitor: 扫码登录出错: {type(e).__name__}: {e}")
+            msg = f"❌ 扫码登录出错（{type(e).__name__}），请稍后重新发送 /weibo_login。"
+        finally:
+            try:
+                img_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        await self._send_text_to_targets([target], msg, reason="扫码登录结果")
+
     def _set_cookie_health_status(self, status: str) -> bool:
         """更新 Cookie 健康状态，供页面展示；状态保存失败不影响监控。"""
         if status not in {"valid", "invalid", "unknown", "error", "unconfigured"}:
@@ -3559,6 +3743,8 @@ class WeiboMonitor(Star):
         while self.running:
             try:
                 self._enqueue_pending_deliveries()
+                if self._sso_renew_due():
+                    await self._sso_renew("定时")
                 now = self._get_utc8_now()
                 current_time_str = now.strftime("%H:%M")
                 current_date_str = now.strftime("%Y%m%d")
@@ -3669,6 +3855,12 @@ class WeiboMonitor(Star):
                     else:
                         # 检查 Cookie 健康
                         cookie_health_status = await self._check_cookie_health()
+                        if (
+                            cookie_health_status == "invalid"
+                            and self._sso_retry_allowed()
+                            and await self._sso_renew("Cookie 失效后自动") == "ok"
+                        ):
+                            cookie_health_status = await self._check_cookie_health()
                         self._set_cookie_health_status(cookie_health_status)
                         if cookie_health_status != "valid":
                             if cookie_health_status == "invalid":
@@ -3683,7 +3875,7 @@ class WeiboMonitor(Star):
                                         failed,
                                     ) = await self._send_text_to_targets(
                                         notify_targets,
-                                        "⚠️ 微博监控 Cookie 失效提醒：已配置的微博 Cookie 验证为未登录，微博动态自动监控已暂停。\n常见原因是微博风控暂时冻结了登录：先在浏览器打开 https://m.weibo.cn 登录或完成验证（不要点退出登录），插件每轮会自动复查，恢复后自动继续推送并补推期间的微博。\n若半小时后仍未恢复，再重新获取 Cookie，更新后使用 /weibo_verify 验证。",
+                                        self._cookie_invalid_message(),
                                         reason="Cookie 失效通知",
                                     )
                                     if successful:
