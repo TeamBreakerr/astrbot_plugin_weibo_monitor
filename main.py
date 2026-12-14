@@ -3683,7 +3683,7 @@ class WeiboMonitor(Star):
                                         failed,
                                     ) = await self._send_text_to_targets(
                                         notify_targets,
-                                        "⚠️ 微博监控 Cookie 失效提醒：已配置的微博 Cookie 验证为未登录或已失效，微博动态自动监控已暂停。\n请重新获取 Cookie，更新后使用 /weibo_verify 验证。",
+                                        "⚠️ 微博监控 Cookie 失效提醒：已配置的微博 Cookie 验证为未登录，微博动态自动监控已暂停。\n常见原因是微博风控暂时冻结了登录：先在浏览器打开 https://m.weibo.cn 登录或完成验证（不要点退出登录），插件每轮会自动复查，恢复后自动继续推送并补推期间的微博。\n若半小时后仍未恢复，再重新获取 Cookie，更新后使用 /weibo_verify 验证。",
                                         reason="Cookie 失效通知",
                                     )
                                     if successful:
